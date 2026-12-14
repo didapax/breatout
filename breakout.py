@@ -10,6 +10,8 @@ Controles:
   ESC             menú
   Q               salir
 
+Las 5 mejores puntuaciones (con iniciales) se guardan en ~/.breakout_scores.json.
+
 En terminales con el "protocolo de teclado de kitty" (kitty, foot, WezTerm,
 Ghostty...) la paleta se mueve de forma continua mientras mantienes la tecla.
 En otras terminales se usa un modo compatible basado en la auto-repetición.
@@ -23,8 +25,10 @@ import re
 import sys
 import time
 
-HS_FILE = os.path.expanduser("~/.breakout_highscore")
+SCORES_FILE = os.path.expanduser("~/.breakout_scores.json")
+LEGACY_HS_FILE = os.path.expanduser("~/.breakout_highscore")   # formato antiguo
 CFG_FILE = os.path.expanduser("~/.breakout_config.json")
+TOP_N = 5
 TICK = 1 / 40          # 40 FPS
 BRICK_W, GAP = 5, 1
 PAD_W, PAD_W_WIDE = 12, 22
@@ -40,20 +44,41 @@ POWERUPS = {            # tipo: (texto, color)
 }
 
 
-def load_hs():
+def _ordenar(scores):
+    return sorted(scores, key=lambda e: e.get("puntos", 0), reverse=True)[:TOP_N]
+
+
+def load_scores():
+    """Top 5 de ~/.breakout_scores.json (importa el récord del formato antiguo)."""
     try:
-        with open(HS_FILE) as f:
-            return int(f.read().strip() or 0)
+        with open(SCORES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return _ordenar([e for e in data if isinstance(e, dict)])
     except (OSError, ValueError):
-        return 0
-
-
-def save_hs(value):
+        pass
     try:
-        with open(HS_FILE, "w") as f:
-            f.write(str(value))
+        with open(LEGACY_HS_FILE) as f:
+            old = int(f.read().strip() or 0)
+        if old > 0:
+            return [{"nombre": "---", "puntos": old, "nivel": 0}]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def save_scores(scores):
+    scores = _ordenar(scores)
+    try:
+        with open(SCORES_FILE, "w", encoding="utf-8") as f:
+            json.dump(scores, f, indent=2, ensure_ascii=False)
     except OSError:
         pass
+    return scores
+
+
+def qualifies(points, scores):
+    return points > 0 and (len(scores) < TOP_N or points > scores[-1].get("puntos", 0))
 
 
 def load_cfg():
@@ -176,6 +201,8 @@ class Input:
                 events.append(("key", "enter", PRESS, 1))
             elif ch == " ":
                 events.append(("key", "space", PRESS, 1))
+            elif ch in "\x7f\x08":
+                events.append(("key", "backspace", PRESS, 1))
             elif ch == "\x03":
                 events.append(("key", "ctrl-c", PRESS, 1))
             elif ch.isprintable() and ord(ch) < 128:
@@ -227,9 +254,12 @@ class Game:
         self.scr = scr
         self.inp = inp or Input(scr)
         self.h, self.w = scr.getmaxyx()
-        self.hs = load_hs()
+        self.scores = load_scores()
+        self.hs = self.scores[0]["puntos"] if self.scores else 0
         self.cfg = load_cfg()
         self.new_record = False
+        self.name, self.after_name = "", None
+        self.last_rank = None
         self.last_beep = 0.0
         self.msg, self.msg_ticks = "", 0
         self.menu_idx = 0
@@ -264,6 +294,9 @@ class Game:
     def reset(self):
         self.score, self.lives, self.level = 0, 3, 1
         self.new_record = False
+        self.score_saved = False
+        self.last_rank = None
+        self.hs = self.scores[0]["puntos"] if self.scores else 0
         self.new_level()
 
     def new_level(self):
@@ -320,7 +353,7 @@ class Game:
             self.vy *= k
 
     # ------------------------------------------------------------ entrada
-    MENU = ("Jugar", "Sonido", "Salir")
+    MENU = ("Jugar", "Récords", "Sonido", "Salir")
 
     def menu_action(self, name):
         """Teclas del menú principal. Devuelve False para salir del juego."""
@@ -335,6 +368,8 @@ class Game:
         elif name in ("space", "enter"):
             if choice == "Jugar":
                 self.reset()
+            elif choice == "Récords":
+                self.state = "scores"
             elif choice == "Sonido":
                 self.toggle_sound()
             else:
@@ -343,16 +378,56 @@ class Game:
             return False
         return True
 
+    # ------------------------------------------------------------ récords
+    def finish(self, then):
+        """Si la puntuación entra en el top 5, pide iniciales antes de `then`
+        ("gameover", "menu" o "quit"). Devuelve True si se pidieron."""
+        if not self.score_saved and qualifies(self.score, self.scores):
+            self.state, self.name, self.after_name = "initials", "", then
+            self.held.clear()
+            return True
+        return False
+
+    def save_entry(self):
+        entry = {"nombre": self.name, "puntos": self.score, "nivel": self.level,
+                 "fecha": time.strftime("%Y-%m-%d")}
+        self.scores = save_scores(self.scores + [entry])
+        self.last_rank = next((i for i, e in enumerate(self.scores) if e is entry), None)
+        self.hs = self.scores[0]["puntos"]
+        self.score_saved = True
+
+    def initials_action(self, name):
+        if name == "enter" and self.name or name == "esc":
+            if name == "enter":
+                self.save_entry()
+            else:
+                self.score_saved = True          # ESC: no guardar
+            if self.after_name == "quit":
+                return False
+            self.state = self.after_name
+        elif name == "backspace":
+            self.name = self.name[:-1]
+        elif len(name) == 1 and name.isalnum() and len(self.name) < 3:
+            self.name += name.upper()
+        return True
+
     def action(self, name):
         """Acciones del juego (no incluye el movimiento continuo)."""
         if self.state == "menu":
             return self.menu_action(name)
+        if self.state == "initials":
+            return self.initials_action(name)
+        if self.state == "scores":
+            if name in ("space", "enter", "esc", "q"):
+                self.state = "menu"
+            return True
         if name == "q":
-            return False
+            return self.finish("quit")
         if name == "m":
             self.toggle_sound()
         elif name == "esc":
-            self.state = "menu"
+            if not self.finish("menu"):
+                self.state = "menu"
             self.held.clear()
         elif name == "r":
             self.reset()
@@ -426,7 +501,7 @@ class Game:
                 _, name, etype, _mods = ev
                 if name == "ctrl-c":
                     return False
-                if name in DIRS and self.state != "menu":
+                if name in DIRS and self.state not in ("menu", "initials", "scores"):
                     self.on_dir(DIRS[name], etype)
                     continue
                 if etype == RELEASE:
@@ -582,15 +657,16 @@ class Game:
         if self.lives <= 0:
             self.state = "gameover"
             self.check_record()
+            self.finish("gameover")
         else:
             self.flash("¡BOLA PERDIDA!")
             self.serve()
 
     def check_record(self):
+        """Actualiza el récord mostrado en el HUD (se guarda al terminar)."""
         if self.score > self.hs:
             self.hs = self.score
             self.new_record = True
-            save_hs(self.hs)
 
     # ------------------------------------------------------------ dibujo
     def draw(self):
@@ -599,6 +675,14 @@ class Game:
 
         if self.state == "menu":
             self.draw_menu()
+            s.refresh()
+            return
+        if self.state == "scores":
+            self.draw_scores()
+            s.refresh()
+            return
+        if self.state in ("gameover", "initials"):
+            self.draw_final()
             s.refresh()
             return
 
@@ -658,14 +742,58 @@ class Game:
         elif self.state == "levelup":
             self.center(h // 2 + 3, f"¡NIVEL COMPLETADO!  +1 vida", curses.color_pair(3) | curses.A_BOLD)
             self.center(h // 2 + 4, f"ESPACIO para ir al nivel {self.level}", curses.A_BOLD)
-        elif self.state == "gameover":
-            self.center(h // 2 + 2, "  G A M E   O V E R  ", curses.color_pair(1) | curses.A_BOLD | curses.A_REVERSE)
-            self.center(h // 2 + 4, f"Puntuación final: {self.score}", curses.A_BOLD)
-            if self.new_record:
-                self.center(h // 2 + 5, "★ ¡NUEVO RÉCORD! ★", curses.color_pair(2) | curses.A_BOLD)
-            self.center(h // 2 + 7, "ESPACIO jugar de nuevo · ESC menú · Q salir", curses.A_DIM)
 
         s.refresh()
+
+    def draw_table(self, y, highlight=None):
+        """Dibuja el top 5 a partir de la fila y."""
+        self.center(y, "★  TOP 5 RÉCORDS  ★", curses.color_pair(2) | curses.A_BOLD)
+        self.center(y + 1, "─" * 28, curses.A_DIM)
+        if not self.scores:
+            self.center(y + 3, "Sin récords aún", curses.A_DIM)
+            return
+        for i in range(TOP_N):
+            if i < len(self.scores):
+                e = self.scores[i]
+                nivel = e.get("nivel", 0)
+                line = (f"{i + 1}. {str(e.get('nombre', '---'))[:3]:<3}  "
+                        f"{e.get('puntos', 0):>7}  niv {nivel if nivel else '-':>2}")
+            else:
+                line = f"{i + 1}. ---  {'':>7}        "
+            attr = (curses.A_BOLD | curses.A_REVERSE | curses.color_pair(3) if i == highlight
+                    else curses.A_BOLD if i < len(self.scores) else curses.A_DIM)
+            self.center(y + 2 + i, line, attr)
+
+    def draw_scores(self):
+        h = self.h
+        self.draw_table(h // 2 - 5)
+        self.center(h // 2 + 4, "ESPACIO / ESC volver", curses.A_DIM)
+
+    def draw_final(self):
+        h = self.h
+        self.center(h // 2 - 8, "  G A M E   O V E R  ",
+                    curses.color_pair(1) | curses.A_BOLD | curses.A_REVERSE)
+        self.center(h // 2 - 6, f"Puntuación final: {self.score}   Nivel: {self.level}",
+                    curses.A_BOLD)
+        if self.state == "initials":
+            preview = self.scores + [{"nombre": (self.name or "").ljust(3, "_"),
+                                      "puntos": self.score, "nivel": self.level, "_yo": 1}]
+            preview = _ordenar(preview)
+            rank = next(i for i, e in enumerate(preview) if e.get("_yo"))
+            real, self.scores = self.scores, preview
+            self.draw_table(h // 2 - 4, highlight=rank)
+            self.scores = real
+            self.center(h // 2 + 4, "★ ¡NUEVO RÉCORD! Escribe tus iniciales ★",
+                        curses.color_pair(2) | curses.A_BOLD)
+            slots = "  ".join(self.name[i] if i < len(self.name) else "_" for i in range(3))
+            self.center(h // 2 + 6, f"[ {slots} ]", curses.A_BOLD | curses.A_REVERSE)
+            self.center(h // 2 + 8, "ENTER aceptar · ⌫ borrar · ESC no guardar", curses.A_DIM)
+        else:
+            self.draw_table(h // 2 - 4, highlight=self.last_rank)
+            if self.last_rank == 0:
+                self.center(h // 2 + 4, "★ ¡NUEVO RÉCORD ABSOLUTO! ★",
+                            curses.color_pair(2) | curses.A_BOLD)
+            self.center(h // 2 + 7, "ESPACIO jugar de nuevo · ESC menú · Q salir", curses.A_DIM)
 
     def draw_menu(self):
         h = self.h
@@ -674,7 +802,12 @@ class Game:
                  "╚═══════════════════════╝"]
         for i, line in enumerate(title):
             self.center(h // 2 - 8 + i, line, curses.color_pair(2) | curses.A_BOLD)
-        self.center(h // 2 - 4, f"Récord: {self.hs}", curses.A_DIM)
+        if self.scores:
+            top = self.scores[0]
+            self.center(h // 2 - 4, f"Récord: {top.get('puntos', 0)}  ({top.get('nombre', '---')})",
+                        curses.A_DIM)
+        else:
+            self.center(h // 2 - 4, "Récord: —", curses.A_DIM)
 
         for i, item in enumerate(self.MENU):
             label = item
