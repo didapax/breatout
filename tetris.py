@@ -651,11 +651,14 @@ def pedir_iniciales(stdscr, puntos):
         escribir(stdscr, y, x, "   ¡NUEVO RÉCORD!     ", curses.A_REVERSE | curses.A_BOLD | curses.color_pair(2))
         escribir(stdscr, y + 1, x, f"  Puntos: {puntos:<12}", curses.A_REVERSE)
         escribir(stdscr, y + 2, x, f"  Iniciales: {nombre:_<3}       ", curses.A_REVERSE)
-        escribir(stdscr, y + 3, x, "  Enter para aceptar  ", curses.A_REVERSE | curses.A_DIM)
+        escribir(stdscr, y + 3, x, "  Enter: guardar      ", curses.A_REVERSE | curses.A_DIM)
+        escribir(stdscr, y + 4, x, "  Esc: no guardar     ", curses.A_REVERSE | curses.A_DIM)
         stdscr.refresh()
         tecla = stdscr.getch()
         if tecla in (10, 13, curses.KEY_ENTER) and nombre:
             return nombre
+        if tecla == 27:
+            return None
         if tecla in (curses.KEY_BACKSPACE, 127, 8):
             nombre = nombre[:-1]
         elif 0 <= tecla < 256 and chr(tecla).isalnum() and len(nombre) < 3:
@@ -755,14 +758,15 @@ def main(stdscr):
 
         if es_nuevo_record(juego.puntuacion, top_scores):
             nombre = pedir_iniciales(stdscr, juego.puntuacion)
-            top_scores.append({
-                "nombre": nombre,
-                "puntos": juego.puntuacion,
-                "nivel": juego.nivel,
-                "lineas": juego.lineas,
-                "tiempo": int(juego.tiempo_jugado()),
-            })
-            top_scores = guardar_scores(top_scores)
+            if nombre is not None:
+                top_scores.append({
+                    "nombre": nombre,
+                    "puntos": juego.puntuacion,
+                    "nivel": juego.nivel,
+                    "lineas": juego.lineas,
+                    "tiempo": int(juego.tiempo_jugado()),
+                })
+                top_scores = guardar_scores(top_scores)
             dibujar(stdscr, juego, top_scores)
 
         if salio and juego.puntuacion == 0:
